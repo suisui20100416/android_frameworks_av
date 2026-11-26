@@ -569,7 +569,9 @@ status_t CameraClient::takePicture(int msgType) {
 
     Mutex::Autolock lock(mLock);
     status_t result = checkPidAndHardware();
-    if (result != NO_ERROR) return result;
+    if (result != NO_ERROR) {
+        return result;
+    }
 
     if ((msgType & CAMERA_MSG_RAW_IMAGE) &&
         (msgType & CAMERA_MSG_RAW_IMAGE_NOTIFY)) {
@@ -628,8 +630,12 @@ status_t CameraClient::setParameters(const String8& params) {
 
 // get preview/capture parameters - key/value pairs
 String8 CameraClient::getParameters() const {
+
     Mutex::Autolock lock(mLock);
-    if (checkPidAndHardware() != NO_ERROR) return String8();
+    status_t check_result = checkPidAndHardware();
+    if (check_result != NO_ERROR) {
+        return String8();
+    }
 
     String8 params(mHardware->getParameters().flatten());
     LOG1("getParameters (pid %d) (%s)", getCallingPid(), params.string());
@@ -721,7 +727,10 @@ status_t CameraClient::sendCommand(int32_t cmd, int32_t arg1, int32_t arg2) {
 #endif
     }
 
-    return mHardware->sendCommand(cmd, arg1, arg2);
+    /* lte26007: 联芯 HAL 的 send_command 实现损坏 (camtest10: cmd=1 即
+     * free 野指针 SIGSEGV, tombstone dlfree corrupt block), 一律不透传,
+     * 当作成功处理; 平滑变焦等效果丢失可接受 */
+    return OK;
 }
 
 // ----------------------------------------------------------------------------

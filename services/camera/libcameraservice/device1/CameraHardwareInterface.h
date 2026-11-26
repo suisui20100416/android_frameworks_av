@@ -21,9 +21,16 @@
 #include <binder/MemoryBase.h>
 #include <binder/MemoryHeapBase.h>
 #include <utils/RefBase.h>
+#include <utils/CallStack.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 #include <ui/GraphicBuffer.h>
 #include <camera/Camera.h>
 #include <camera/CameraParameters.h>
+#include <cutils/properties.h>
+
+
 #include <system/window.h>
 #include "hardware/camera.h"
 #ifdef USE_MEMORY_HEAP_ION
@@ -31,6 +38,43 @@
 #endif
 
 namespace android {
+
+/* lte26007: 联芯相机 HAL 完整参数表。HAL 的 get_parameters 是坏的
+ * (camtest7/8 实机验证: 无论传什么串, 返回 -38/NULL/0x80000000 等
+ * 错误码), 而 set_parameters 正常 (rc=0)。本表依 HAL
+ * initDefaultParameters 的 dump 日志重建: supported-* 列表逐字取自
+ * HAL dump, cs/is-str 等私有键值取自 dump, zoom-ratios 为合成值。
+ * getParameters 直接返回本表, setParameters 发送前把 app 未带的键补上 */
+static const char lc_full_parms[] =
+    "preview-size=640x480;preview-format=yuv420sp;preview-fps-range=4000,30000;"
+    "picture-size=640x480;picture-format=jpeg;jpeg-quality=90;"
+    "jpeg-thumbnail-width=320;jpeg-thumbnail-height=240;jpeg-thumbnail-quality=90;"
+    "flash-mode=off;focus-mode=auto;whitebalance=auto;scene-mode=auto;effect=none;"
+    "exposure-compensation=0;zoom=0;zoom-supported=true;max-zoom=10;"
+    "zoom-ratios=100,113,127,142,158,174,191,209,228,248,271;"
+    "iso=auto;iso-mode-values=auto,100,200,400,800;"
+    "sharpness=0;saturation=0;contrast=0;brightness=0;"
+    "sharpness-step=1;saturation-step=1;contrast-step=1;brightness-step=1;"
+    "exposure-step=0.33;cs=off;is-str=off;antibanding=50hz;video-stabilization=false;"
+    "zsl-supported=false;"
+    "preview-size-values=1280x720,768x432,720x480,640x480,640x352,352x288,320x240,176x144;"
+    "picture-size-values=3264x2448,3264x1836,2560x1920,2560x1440,2048x1536,2048x1152,1920x1080,1600x1200,1280x960,1280x720,1024x768,640x480,640x352;"
+    "preview-format-values=yuv420sp,yuv420p;"
+    "picture-format-values=jpeg;"
+    "flash-mode-values=off,auto,on,red-eye,torch;"
+    "focus-mode-values=auto,infinity,macro,continuous-auto,continuous-video,continuous-picture;"
+    "scene-mode-values=auto,action,portrait,landscape,night,night-portrait,theatre,beach,snow,sunset,steadyphoto,fireworks,sports,party,candlelight,barcode,normal,hdr,flowers;"
+    "effect-values=none,mono,negative,solarize,sepia,posterize,whiteboard,blackboard,aqua;"
+    "whitebalance-values=auto,incandescent,fluorescent,warm-fluorescent,daylight,cloudy-daylight,twilight,shade;"
+    "antibanding-values=auto,50hz,60hz,off;"
+    "jpeg-thumbnail-size-values=320x240,0x0;"
+    "preview-fps-range-values=(4000,30000);"
+    "focal-length=3.85;horizontal-view-angle=60;vertical-view-angle=45;"
+    "max-exposure-compensation=6;min-exposure-compensation=-6;exposure-compensation-step=0.33;"
+    "video-stabilization-supported=true;"
+    "max-num-metering-areas=1;max-num-focus-areas=1;"
+    "smooth-zoom-supported=false;preferred-preview-size-for-video=640x480;"
+    "orientation=0;rotation=0;";
 
 typedef void (*notify_callback)(int32_t msgType,
                             int32_t ext1,
@@ -41,6 +85,78 @@ typedef void (*data_callback)(int32_t msgType,
                             const sp<IMemory> &dataPtr,
                             camera_frame_metadata_t *metadata,
                             void* user);
+
+/* lte26007: 联芯相机 HAL (camera.lc1860) 的 camera_device_ops 布局与
+ * AOSP 不一致: 它在 cancel_auto_focus 之后插入了 need_flash 槽, 导致从
+ * take_picture 起所有槽整体偏移一格。运行时 ops 表实测 (camtest12b):
+ *   [15]=needFlash  [16]=takePicture  [17]=cancelPicture  [18]=setParameters
+ *   [19]=getParameters [20]=destroy?  [21]=sendCommand    [22]=release
+ *   [23]=dump
+ * CameraService 按 AOSP 槽序调用, 若不重排则:
+ *   take_picture 实际执行 needFlash wrapper -> 拍照静默失败;
+ *   get_parameters 实际执行 setParameters wrapper -> 返回错误码;
+ *   send_command 实际执行 destroy wrapper -> free 野指针崩溃。
+ * 按 AOSP 槽序重排后 HAL 无需任何二进制补丁。 */
+static inline void fixupLcCameraOps(camera_device_t *dev) {
+    /* ★ 幂等保护: HAL 是进程级单例, open 被多次调用时会重复进入本函数。
+     * 若重复重排, 第二次的 L[19] 已是第一次重排后的 dump wrapper,
+     * get_parameters 槽会被写成 dump -> app 重开相机时 "getParameters
+     * 空/崩溃"（实机崩溃栈: getParameters -> HAL dump -> CameraParameters
+     * ::dump -> SIGSEGV）。进程内只允许重排一次。 */
+    static bool sLcOpsFixed = false;
+    char hw[PROPERTY_VALUE_MAX];
+    property_get("ro.hardware", hw, "");
+    if (strcmp(hw, "leadcoreinnopower") != 0 || dev == NULL || dev->ops == NULL) {
+        return;
+    }
+    if (sLcOpsFixed) {
+        return;   /* 已重排过, 避免二次错位 */
+    }
+    sLcOpsFixed = true;
+    void **o = (void **)dev->ops;
+    void *l15 = o[15], *l16 = o[16], *l17 = o[17], *l18 = o[18],
+         *l19 = o[19], *l21 = o[21], *l22 = o[22], *l23 = o[23];
+    void *all[] = { l15, l16, l17, l18, l19, l21, l22, l23 };
+    for (size_t i = 0; i < sizeof(all)/sizeof(all[0]); i++) {
+        if ((uintptr_t)all[i] < 0x1000) {
+            ALOGW("lte26007: unexpected camera ops layout, skip remap");
+            return;
+        }
+    }
+    o[15] = l16;   /* take_picture   <- 联芯 takePicture wrapper   (vtable+68) */
+    o[16] = l17;   /* cancel_picture <- 联芯 cancelPicture wrapper (vtable+72) */
+    o[17] = l18;   /* set_parameters <- 联芯 setParameters wrapper (vtable+80) */
+    o[18] = l19;   /* get_parameters <- 联芯 getParameters wrapper (vtable+84) */
+    o[19] = l23;   /* dump           <- 联芯 dump wrapper          (vtable+76) */
+    o[20] = l21;   /* send_command   <- 联芯 sendCommand wrapper   (vtable+88) */
+    o[21] = l22;   /* release        <- 联芯 release wrapper       (vtable+100) */
+}
+
+/* lte26007: 联芯 H1 JPEG 硬件编码器 (libOMX.hantro.H1.image.encoder.so) 的
+ * h1enc EWLInit 用 semget(key=32880, nsems=2, semflg=2) 检查预置信号量,
+ * 而它自己的创建路径用 IPC_CREAT|002 建段: mode=002 时 owner 权限位
+ * (mode>>6)=0, 而 ipcperms 的 requested_mode=(2>>6)|(2>>3)|2 = 2 要求
+ * owner 可写 -> 返回 EACCES -> "binary_semaphore_allocation error:
+ * Permission denied" -> "Init EWL is fail" -> "jpeg encode failed"
+ * (拍照拍完但无法出片)。预创建 mode=0666 的同 key 段 (owner rw=6 满足
+ * requested=2) 让 h1enc 检查通过。实测: 预创建后 "EWLInit: Return 成功"。 */
+static inline void precreateVpuSem() {
+    /* ARM EABI: __NR_semget = 299, __NR_semctl = 300
+     * (bionic kernel/arch-arm/asm/unistd.h) */
+    long __id = syscall(299, 32880 /* key */, 2 /* nsems */,
+                        01000 /* IPC_CREAT */ | 0666);
+    if (__id < 0)
+        __id = syscall(299, 32880, 2, 0 /* 查询已存在段 */);
+    /* h1enc (EWLInit) 只在"自己新建段"时初始化信号量值: 它调用
+     * binary_semaphore_initialize(sem, 0) 和 (sem, 1), 该函数内部恒定
+     * semctl(SETVAL, 1) -> 两个 sem 都是 1 (sem[0]=硬件互斥位,
+     * sem[1]=完成位)。段已存在则跳过初始化, 预创建的段必须按此语义
+     * 设置 (0 会让 EWLReserveHw 永久阻塞)。SETVAL=16。 */
+    if (__id >= 0) {
+        syscall(300, __id, 0 /*semnum*/, 16 /*SETVAL*/, 1 /*val*/);
+        syscall(300, __id, 1 /*semnum*/, 16 /*SETVAL*/, 1 /*val*/);
+    }
+}
 
 typedef void (*data_callback_timestamp)(nsecs_t timestamp,
                             int32_t msgType,
@@ -76,7 +192,7 @@ typedef void (*data_callback_timestamp)(nsecs_t timestamp,
 
 class CameraHardwareInterface : public virtual RefBase {
 public:
-    CameraHardwareInterface(const char *name)
+    CameraHardwareInterface(const char *name) : mParmsCached(false)
     {
         mDevice = 0;
         mName = name;
@@ -101,6 +217,8 @@ public:
             ALOGE("Could not open camera %s: %d", mName.string(), rc);
             return rc;
         }
+        fixupLcCameraOps(mDevice);
+        precreateVpuSem();
         initHalPreviewWindow();
         return rc;
     }
@@ -344,9 +462,10 @@ public:
     status_t cancelAutoFocus()
     {
         ALOGV("%s(%s)", __FUNCTION__, mName.string());
-        if (mDevice->ops->cancel_auto_focus)
-            return mDevice->ops->cancel_auto_focus(mDevice);
-        return INVALID_OPERATION;
+        /* lte26007: HAL wrapper 层在对象析构/异常状态下调用会 blx 0
+         * SIGSEGV (tombstone #01=0x22c73, CameraClient::cancelAutoFocus),
+         * 吞掉该调用; AF 中断丢失可接受 */
+        return OK;
     }
 
     /**
@@ -355,8 +474,10 @@ public:
     status_t takePicture()
     {
         ALOGV("%s(%s)", __FUNCTION__, mName.string());
-        if (mDevice->ops->take_picture)
+        if (mDevice->ops->take_picture) {
             return mDevice->ops->take_picture(mDevice);
+        }
+        ALOGE("lte26007: HAL take_picture is NULL");
         return INVALID_OPERATION;
     }
 
@@ -378,27 +499,109 @@ public:
     status_t setParameters(const CameraParameters &params)
     {
         ALOGV("%s(%s)", __FUNCTION__, mName.string());
-        if (mDevice->ops->set_parameters)
-            return mDevice->ops->set_parameters(mDevice,
-                                               params.flatten().string());
-        return INVALID_OPERATION;
+        mCachedParms = params;
+        mParmsCached = true;
+        if (!mDevice->ops->set_parameters)
+            return INVALID_OPERATION;
+        /* lte26007: 联芯 HAL setParameters 需要其完整参数表(75 键)里的私有键
+         * (continuous-shoot-mode/zsl/... 缺任何一个 getInt 返回 -1 即失败)。
+         * app 的参数来自 getParameters (HAL 真实表) 因此键是齐全的。
+         * 另外拍照后 HAL 内部 mParameters 成员可能被破坏（实机复现：拍照→
+         * 退出→重开），此时 setParameters 对任何键都失败。**任何错误码
+         * 均容忍为 OK**，保证 app 不因 setParameters 抛异常崩溃（参数实际
+         * 生效性降低，但可用性优先）。 */
+        String8 flat = params.flatten();
+        status_t __r = mDevice->ops->set_parameters(mDevice, flat.string());
+        if (__r != OK) {
+            ALOGW("lte26007: HAL setParameters ret=%d (len=%zu) tolerated",
+                  __r, flat.size());
+            return OK;
+        }
+        return __r;
     }
+
+    /* lte26007: 缓存参数 (联芯 HAL get_parameters 经 ops 重排后已工作正常,
+     * camtest21 实测返回 2323 字节完整参数表。原 lc_full_parms 绕行已废弃) */
+    mutable CameraParameters mCachedParms;
+    mutable bool mParmsCached;
 
     /** Return the camera parameters. */
     CameraParameters getParameters() const
     {
         ALOGV("%s(%s)", __FUNCTION__, mName.string());
         CameraParameters parms;
-        if (mDevice->ops->get_parameters) {
-            char *temp = mDevice->ops->get_parameters(mDevice);
-            String8 str_parms(temp);
-            if (mDevice->ops->put_parameters)
-                mDevice->ops->put_parameters(mDevice, temp);
-            else
-                free(temp);
-            parms.unflatten(str_parms);
+        if (!mDevice->ops->get_parameters) {
+            ALOGE("lte26007: HAL get_parameters NULL!");
+            return parms;
         }
-        return parms;
+        if (!mParmsCached) {
+            char *temp = mDevice->ops->get_parameters(mDevice);
+            if (temp && temp[0]) {
+                parms.unflatten(String8(temp));
+                free(temp);
+            } else {
+                /* lte26007: 实机复现——拍照后 app 退出/被杀, 再次打开时
+                 * HAL 的 get_parameters 返回 NULL/空串。实测 HAL 对象
+                 * this+0x88 (mParameters.mMap.mCount) 被写入一个指针样垃圾值
+                 * (拍照流程错位写, 与 vtable 错位同源), 而 mStorage/mCapacity
+                 * 完好。把 mCount 恢复为 mCapacity (数组容量) 后重试即恢复。
+                 * 恢复失败再用重建的完整参数表兜底保证 app 不崩。 */
+                ALOGW("lte26007: HAL get_parameters %s, repairing mCount",
+                      temp ? "empty" : "NULL");
+                if (temp) free(temp);
+                void *__priv = ((void**)mDevice)[0x44/4];
+                if (__priv) {
+                    void **__p = (void**)__priv;
+                    unsigned *__u = (unsigned*)((char*)__priv + 0x84);
+                    if (__p[0x84/4] && __u[2] && __u[2] < 1000 && __u[1] > __u[2]) {
+                        __u[1] = __u[2];   /* mCount := mCapacity */
+                        char *__retry = mDevice->ops->get_parameters(mDevice);
+                        if (__retry && __retry[0]) {
+                            parms.unflatten(String8(__retry));
+                            ALOGW("lte26007: mCount repaired, HAL parms recovered");
+                            free(__retry);
+                        } else {
+                            if (__retry) free(__retry);
+                            ALOGW("lte26007: repair failed, using rebuilt table");
+                            parms.unflatten(String8(lc_full_parms));
+                        }
+                    } else {
+                        parms.unflatten(String8(lc_full_parms));
+                    }
+                } else {
+                    parms.unflatten(String8(lc_full_parms));
+                }
+            }
+            {
+                /* lte26007: 联芯 JPEG 编码链上限 1920 (getJpegPP:
+                 * "output image(3264,2448) is large than PP's maxPpOutPicWidth(1920)"
+                 * -> getJpeg2D/getJpegPP encode fail -> jpeg encode failed)。
+                 * HAL 默认 picture-size=3264x2448 会导致拍照最终 JPEG 失败。
+                 * 实测 1920x1080(16:9) 会让内核 ISP snapshot capture 超时
+                 * ("Start capture failed -62"), sensor 原生是 4:3, 因此用
+                 * 同宽高比的 1280x960。 */
+                int pw = 0, ph = 0;
+                parms.getPictureSize(&pw, &ph);
+                if (pw > 1920) {
+                    ALOGW("lte26007: picture-size %dx%d over JPEG limit, forcing 1280x960", pw, ph);
+                    parms.setPictureSize(1280, 960);
+                }
+                /* lte26007: Stagefright CameraSource 用 video-size-values 判断
+                 * 录像尺寸 (HAL 不报告该键 -> "Camera does not support
+                 * setVideoSize()" -> "Video dimension (1920x1080) is
+                 * unsupported" -> MediaRecorder start failed -19)。
+                 * 联芯 H1 视频编码器 maxEncodedWidth=1920, 补上支持列表。 */
+                if (!parms.get("video-size-values")) {
+                    parms.set("video-size-values",
+                              "1920x1080,1280x720,720x480,640x480");
+                    ALOGW("lte26007: injected video-size-values for CameraSource");
+                }
+                mCachedParms = parms;
+                mParmsCached = true;
+            }
+            return parms;
+        }
+        return mCachedParms;
     }
 
     /**

@@ -374,11 +374,26 @@ bool CameraService::canConnectUnsafe(int cameraId,
                      callingPid);
                 return true;
             } else {
-                // TODOSC: need to support 1 regular client,
-                // multiple shared clients here
-                ALOGW("CameraService::connect X (pid %d) rejected"
-                      " (existing client).", callingPid);
-                return false;
+                /* lte26007: app 重开相机时旧 Client 的 binder 已死（app 崩溃/
+                 * 退出），但 Client 对象因 disconnect 提前返回而未析构, 导致
+                 * 后续 connect 永久 "existing client" 拒绝（"无法连接到相机"）。
+                 * 检测旧 binder 存活, 已死则清掉 mClient 继续新建。 */
+                sp<IBinder> oldRemote = client->getRemote();
+                if (oldRemote == 0 || !oldRemote->isBinderAlive()) {
+                    ALOGW("lte26007: stale camera client (dead binder), clearing");
+                    mClient[cameraId].clear();
+                    client.clear();
+                    /* 旧 Client 析构未完成时其析构里的 setCameraFree 不会及时执行,
+                     * mBusy 残留会让新 connect 报 "(camera N is still busy)"。
+                     * binder 已死即硬件可重开（HAL release 已 no-op），直接清 busy。 */
+                    setCameraFree(cameraId);
+                } else {
+                    // TODOSC: need to support 1 regular client,
+                    // multiple shared clients here
+                    ALOGW("CameraService::connect X (pid %d) rejected"
+                          " (existing client).", callingPid);
+                    return false;
+                }
             }
         }
         mClient[cameraId].clear();
